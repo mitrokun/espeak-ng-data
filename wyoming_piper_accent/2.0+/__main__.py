@@ -120,6 +120,19 @@ async def main() -> None:
         default=1,
         help="Maximum number of voices to keep loaded in memory (default: 1)",
     )
+    # --- АРГУМЕНТЫ OPENAI СЕРВЕРА ---
+    parser.add_argument(
+        "--openai-host",
+        default="0.0.0.0",
+        help="Host for built-in OpenAI-compatible HTTP server (default: 0.0.0.0)",
+    )
+    parser.add_argument(
+        "--openai-port",
+        type=int,
+        default=None,
+        help="Enable built-in OpenAI-compatible HTTP server on this port (e.g., 8555)",
+    )
+    # --------------------------------
     parser.add_argument("--debug", action="store_true", help="Log DEBUG messages")
     parser.add_argument(
         "--log-format", default=logging.BASIC_FORMAT, help="Format for log messages"
@@ -146,7 +159,7 @@ async def main() -> None:
 
     _LOGGER.debug(args)
 
-    logging.getLogger("piper").setLevel(logging.INFO)
+    logging.getLogger("piper_tts").setLevel(logging.INFO)
 
     if ENG_AVAILABLE:
         _LOGGER.info("English Normalizer: AVAILABLE")
@@ -292,15 +305,34 @@ async def main() -> None:
         _LOGGER.debug("Zeroconf discovery enabled")
 
     _LOGGER.info("Ready")
-    await server.run(
-        partial(
-            PiperEventHandler,
-            wyoming_info,
-            args,
-            voices_info,
-            accentor,
+
+    tasks = [
+        server.run(
+            partial(
+                PiperEventHandler,
+                wyoming_info,
+                args,
+                voices_info,
+                accentor,
+            )
         )
-    )
+    ]
+
+    if args.openai_port:
+        from .openai_server import start_openai_server
+        tasks.append(
+            start_openai_server(
+                args.openai_host,
+                args.openai_port,
+                wyoming_info,
+                args,
+                voices_info,
+                accentor,
+            )
+        )
+
+    await asyncio.gather(*tasks)
+
 
 def get_description(voice_info: Dict[str, Any]):
     """Get a human readable description for a voice."""
@@ -309,8 +341,10 @@ def get_description(voice_info: Dict[str, Any]):
     quality = voice_info["quality"]
     return f"{name} ({quality})"
 
+
 def run():
     asyncio.run(main())
+
 
 if __name__ == "__main__":
     try:

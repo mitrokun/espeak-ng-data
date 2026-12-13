@@ -11,7 +11,12 @@ from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
 import regex as re
-from piper import PiperVoice, SynthesisConfig
+
+try:
+    from piper_tts import PiperVoice, SynthesisConfig
+except ImportError:
+    from piper import PiperVoice, SynthesisConfig
+
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.error import Error
 from wyoming.event import Event
