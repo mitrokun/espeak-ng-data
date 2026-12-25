@@ -4,6 +4,7 @@
 """
 import logging
 import re
+import unicodedata
 from typing import Match
 
 import eng_to_ipa as ipa
@@ -15,8 +16,50 @@ _RE_DOUBLE_Y = re.compile(r'йй')
 _RE_SOFT_SIGN = re.compile(r'([чшщждж])ь')
 _RE_SLASHES = re.compile(r'[/]')
 
-# Поиск английских слов и сокращений с возможной точкой на конце
-_ENG_WORD_PATTERN = re.compile(r"\b(?=[0-9]*[a-zA-Z])[a-zA-Z0-9]+(?:[-'’][a-zA-Z0-9]+)*\b\.?")
+# Символы пали и санскрита (диакритика -> базовая латиница для словаря исключений)
+PALI_MAP = {
+    "ā": "a", "Ā": "A", "ī": "i", "Ī": "I", "ū": "u", "Ū": "U",
+    "ṭ": "t", "Ṭ": "T", "ḍ": "d", "Ḍ": "D", "ṇ": "n", "Ṇ": "N",
+    "ḷ": "l", "Ḷ": "L", "ḹ": "l", "Ḹ": "L",
+    "ṃ": "m", "Ṃ": "M", "ṁ": "m", "Ṁ": "M",
+    "ṅ": "n", "Ṅ": "N", "ŋ": "n", "Ŋ": "N", "ñ": "n", "Ñ": "N",
+    # редкие санскритские символы в комментариях
+    "ś": "s", "Ś": "S", "ṣ": "s", "Ṣ": "S", "ḥ": "h", "Ḥ": "H",
+    "ṛ": "r", "Ṛ": "R", "ṝ": "r", "Ṝ": "R",
+    "ē": "e", "Ē": "E", "ō": "o", "Ō": "O",
+}
+_PALI_CHARS = frozenset(PALI_MAP.keys())
+_PALI_TRANS = str.maketrans(PALI_MAP)
+_PALI_CHARS_STR = "".join(re.escape(c) for c in PALI_MAP)
+
+# Транслитерация пали/санскрита -> кириллица (длинные диграфы идут первыми)
+_PALI_TO_RU_MAP = [
+    ("jh", "джх"), ("ch", "чх"), ("kh", "кх"), ("gh", "гх"),
+    ("th", "тх"), ("dh", "дх"), ("ph", "пх"), ("bh", "бх"),
+    ("sh", "ш"), ("ś", "ш"), ("ṣ", "ш"),
+    ("ṝ", "ри"), ("ṛ", "ри"),
+    ("ṅ", "нг"), ("ŋ", "нг"), ("ñ", "нь"),
+    ("ṃ", "м"), ("ṁ", "м"), ("ḥ", "х"),
+    ("c", "ч"), ("j", "дж"), ("y", "й"),
+    ("ā", "а"), ("ī", "и"), ("ū", "у"), ("ē", "е"), ("ō", "о"),
+    ("ṭ", "т"), ("ḍ", "д"), ("ṇ", "н"), ("ḷ", "л"), ("ḹ", "л"),
+    ("a", "а"), ("b", "б"), ("d", "д"), ("e", "е"), ("f", "ф"),
+    ("g", "г"), ("h", "х"), ("i", "и"), ("k", "к"), ("l", "л"),
+    ("m", "м"), ("n", "н"), ("o", "о"), ("p", "п"), ("q", "к"),
+    ("r", "р"), ("s", "с"), ("t", "т"), ("u", "у"), ("v", "в"),
+    ("w", "в"), ("x", "кс"), ("z", "з"),
+]
+_PALI_RU_REGEX = re.compile("|".join(re.escape(k) for k, _ in _PALI_TO_RU_MAP))
+_PALI_RU_DICT = dict(_PALI_TO_RU_MAP)
+_RE_CONS_YA = re.compile(r'([бвгджзклмнпрстфхцчшщ])й([ауе])')
+_RE_YA = re.compile(r'й([ауе])')
+_YA_MAP = {"а": "я", "у": "ю", "е": "е"}
+
+# Поиск английских и палийских слов и сокращений с возможной точкой на конце
+_ENG_WORD_PATTERN = re.compile(
+    rf"\b(?=[0-9a-zA-Z{_PALI_CHARS_STR}]*[a-zA-Z{_PALI_CHARS_STR}])"
+    rf"[a-zA-Z0-9{_PALI_CHARS_STR}]+(?:[-'’][a-zA-Z0-9{_PALI_CHARS_STR}]+)*\b\.?"
+)
 
 # Паттерн для поиска римских веков, которые НЕЛЬЗЯ трогать англофикатором
 _CENTURY_GUARD_PATTERN = re.compile(
@@ -27,10 +70,19 @@ _CENTURY_GUARD_PATTERN = re.compile(
 )
 
 
+def _transliterate_pali(word: str) -> str:
+    """Преобразует термин пали/санскрита в русскую фонетическую запись."""
+    ru = _PALI_RU_REGEX.sub(lambda m: _PALI_RU_DICT[m.group(0)], word.lower())
+    ru = ru.replace("ньа", "ня").replace("ньу", "ню")
+    ru = _RE_CONS_YA.sub(lambda m: f"{m.group(1)}ь{_YA_MAP[m.group(2)]}", ru)
+    ru = _RE_YA.sub(lambda m: _YA_MAP[m.group(1)], ru)
+    return ru
+
+
 class EnglishNormalizer:
     """
     Инкапсулирует логику для преобразования английских слов
-    в русское фонетическое представление.
+    (и терминов пали/санскрита с диакритикой) в русское фонетическое представление.
     """
     ABBREVIATIONS_NO_DOT = {"mr", "mrs", "ms", "dr", "prof", "st", "jr", "inc"}
 
@@ -40,30 +92,32 @@ class EnglishNormalizer:
         "samsung": "самсунг", "toyota": "тойота", "volkswagen": "фольцваген",
         "coca": "кока", "cola": "кола", "pepsi": "пэпси", "whatsapp": "вотсап",
         "telegram": "телеграм", "youtube": "ютуб", "instagram": "инстаграм",
-        "facebook": "фэйсбук", "twitter": "твиттер", "iphone": "айф+он",
+        "facebook": "фэйсбук", "twitter": "твиттер", "iphone": "айф+он", "spotify": "спотиф+ай",
         "tesla": "тесла", "spacex": "спэйс икс", "amazon": "амазон", "camera": "к+амера",
         "python": "пайтон", "AI": "эй+ай", "api": "эйпиай", "glados": "гл+адос",
-        "IT": "+ай т+и", "wi-fi": "вай фай", "rtx": "эрте+икс", "nasa": "н+аса",
+        "IT": "+ай т+и", "wi-fi": "вай фай", "rtx": "эрте+икс", "nasa": "н+аса", "wav": "в+эйв",
         "photoshop": "фотош+оп", "SOS": "сос", "pdf": "пэдэ+эф", "raw": "р+оу", "dvd": "дивид+и",
         "docker": "д+окер", "runtime ": "рант+айм", "legacy": "л+егаси", "BDSM": "бэд+ээс+эм",
+        "assistant": "ас+истэнт", "wyoming": "ваёминг", "alisa": "алиса", "tts": "тити+эс",
+        "CPU": "сипи+ю", "silero": "сил+еро", "ARM64": "арм 64",
 
         "scp": "эссип+и", "cuda": "ку́да", "ibm": "эйбиэ́м", "usb": "юэсби́", "cpp": "сипип+и",
         "chatgpt": "чат джипити́", "gpt": "джипит+и", "copilot": "копа́йлот", "vpn": "вэпэ+эн",
         "intel": "и́нтэл", "android": "андроид", "linux": "линукс", "3d": "трид+э",
-        "amd": "айэмди́", "enter": "+энта", "setup": "сет+ап", "mode": "мод",
+        "amd": "айэмди́", "enter": "+энта", "setup": "сет+ап", "mode": "мод", "zigbee": "зиг би",
         "pc": "пис+и", "CINEWS": "си Ньюз", "PR": "пи+ар", "HR": "эйч+ар", "debug": "деб+аг",
         "USSA": "юэсэс+эй", "omnilink": "омнил+инк", "data": "д+ата", "classiﬁed": "классиф+айд",
         "LLM": "элэл+эм", "RCP": "эрсип+и", "btw": "байзэв+эй", "roblox": "р+облокс",
 
         "trex": "трэкс", "dddd": "дидидид+и", "psrt": "пиэсэрт+и", "cmsf": "сиэмэс+эф", "grss": "джиарэс+эс",
         "crew": "крю", "shpl": "эсэйчпи+эль", "cctv": "сиситив+и", "aipac": "айп+ак", "kgbt": "кейджибит+и",
-        "ussa": "юэсэс+эй", "ussr": "юэсэс+ар", "b2b": "битуб+и", 
+        "ussa": "юэсэс+эй", "ussr": "юэсэс+ар", "b2b": "битуб+и",
 
-        "SEC": "эс-и-с+и", "UN": "ю+эн", "SEAL": "с+ил", "SWAT": "св+ат", 
+        "SEC": "эс-и-с+и", "UN": "ю+эн", "SEAL": "с+ил", "SWAT": "св+ат",
 
         # Флот, армия и альянсы
         "uss": "юэс+эс", "hms": "эйчэм+эс", "nato": "н+ато",
-        "norad": "н+орад", "darpa": "д+арпа", "usaf": "юэсэй+эф", 
+        "norad": "н+орад", "darpa": "д+арпа", "usaf": "юэсэй+эф",
         "usmc": "юэсэмс+и", "idf": "айди+эф",
 
         # Спецслужбы
@@ -101,7 +155,7 @@ class EnglishNormalizer:
         "video": "видео", "ru": "ру", "com": "ком", "done": "дон", "media": "медиа",
         "hot": "хот", "https": "аштитипиэс", "http": "аштитипи", "upper": "аппер",
         "qualia": "кв+алиа", "authentic": "аут+энтик", "aesthetic": "эст+этик",
-        "stunning": "ст+аннинг", "nice": "найс", "job": "джоб",
+        "stunning": "ст+аннинг", "nice": "найс", "job": "джоб", "pulsar": "пульсар",
     }
 
     IPA_TO_RUSSIAN_MAP = {
@@ -131,7 +185,10 @@ class EnglishNormalizer:
         has_dot = raw_match.endswith('.')
         word_original = raw_match[:-1] if has_dot else raw_match
 
-        normalized_word = word_original.replace("’", "'")
+        has_pali = any(ch in _PALI_CHARS for ch in word_original)
+        normalized_word = (
+            word_original.translate(_PALI_TRANS) if has_pali else word_original
+        ).replace("’", "'")
         word_lower = normalized_word.lower()
 
         # 2. Получаем транслитерацию
@@ -139,6 +196,9 @@ class EnglishNormalizer:
             translated = self.ENGLISH_EXCEPTIONS[normalized_word]
         elif word_lower in self.ENGLISH_EXCEPTIONS:
             translated = self.ENGLISH_EXCEPTIONS[word_lower]
+        elif has_pali:
+            translated = _transliterate_pali(word_original)
+            _LOGGER.debug(f"Pali replacement: '{word_original}' -> '{translated}'")
         else:
             try:
                 ipa_transcription = ipa.convert(word_lower)
@@ -164,9 +224,12 @@ class EnglishNormalizer:
         return translated
 
     def normalize(self, text: str) -> str:
-        """Находит в тексте английские слова и заменяет их на русское произношение, игнорируя века."""
+        """Находит в тексте английские и палийские слова и заменяет их на русское произношение, игнорируя века."""
         if not text:
             return text
+
+        if not text.isascii():
+            text = unicodedata.normalize("NFC", text)
 
         # Если в тексте есть слово 'век', находим диапазоны, которые нельзя трогать
         century_spans = []

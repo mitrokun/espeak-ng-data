@@ -89,6 +89,18 @@ async def main() -> None:
         help="Disable and do not load the automatic stress placement model",
     )
     parser.add_argument(
+        "--stress-model",
+        default="small",
+        choices=["small", "medium", "large", "cascade"],
+        help="RUAccent v2 model tier (default: small)",
+    )
+    parser.add_argument(
+        "--stress-threads",
+        type=int,
+        default=2,
+        help="ONNX Runtime threads for RUAccent v2 (default: 2)",
+    )
+    parser.add_argument(
         "--no-normalization",
         action="store_true",
         help="Disable English and Russian text normalization",
@@ -173,18 +185,24 @@ async def main() -> None:
 
     accentor = None
     if not args.no_automatic_stress:
-        _LOGGER.info("Automatic stress enabled. Attempting to load Silero model...")
+        _LOGGER.info(
+            "Automatic stress enabled. Attempting to load RUAccent v2 "
+            f"(model={args.stress_model}, threads={args.stress_threads})..."
+        )
         try:
-            from silero_stress import load_accentor
-            accentor = load_accentor()
-            _LOGGER.info("Silero Stress model loaded successfully.")
-        except Exception:
+            from ruaccent import RUAccent
+
+            accentor = RUAccent()
+            accentor.load(model=args.stress_model, threads=args.stress_threads)
+            accentor.analyze("Проверка прогрева.")
+            _LOGGER.info("RUAccent v2 loaded successfully.")
+        except Exception as e:
             _LOGGER.warning(
-                "Failed to load Silero Stress model. Automatic stress will be disabled."
+                f"Failed to load RUAccent v2 ({e}). Automatic stress will be disabled."
             )
             accentor = None
     else:
-        _LOGGER.info("Automatic stress is disabled. Silero model will not be loaded.")
+        _LOGGER.info("Automatic stress is disabled. RUAccent v2 will not be loaded.")
 
     voices_info = get_voices(args.download_dir, update_voices=args.update_voices)
     aliases_info: Dict[str, Any] = {}

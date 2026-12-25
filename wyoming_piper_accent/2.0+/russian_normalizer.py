@@ -58,6 +58,15 @@ class RussianNormalizer:
     _ROMAN_MAP = {
         'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000
     }
+    
+    _ORDINAL_STEMS_1_20 = {
+        1: 'перв', 2: 'втор', 3: 'трет', 4: 'четвёрт', 5: 'пят',
+        6: 'шест', 7: 'седьм', 8: 'восьм', 9: 'девят', 10: 'десят',
+        11: 'одиннадцат', 12: 'двенадцат', 13: 'тринадцат', 14: 'четырнадцат', 15: 'пятнадцат',
+        16: 'шестнадцат', 17: 'семнадцат', 18: 'восемнадцат', 19: 'девятнадцат', 20: 'двадцат',
+    }
+
+    _PREP_FOR_LOCATIVE = {'в', 'во', 'о', 'об', 'обо', 'на', 'при'}
 
     _CENTURY_SUFFIX_MAP = {
         'век':    {'ый': 'ый',  'ой': 'ой',  'ий': 'ий'},     # первый, второй, третий
@@ -117,6 +126,7 @@ class RussianNormalizer:
         26: "двадцать шестому", 27: "двадцать седьмому", 28: "двадцать восьмому", 29: "двадцать девятому", 30: "тридцатому",
         31: "тридцать первому"
     }
+    
 
     def __init__(self, use_yo: bool = False):
         self.use_yo = use_yo
@@ -162,6 +172,12 @@ class RussianNormalizer:
             r'(?P<suffix>-[а-яё]{1,3})?'
             r'\s+'
             r'(?P<god>год[а-яё]{0,3})\b',
+            re.IGNORECASE
+        )
+        
+        self.ordinal_pattern = re.compile(
+            r'(?:(?<![\w.,-])(?P<prep>в|во|о|об|обо|на|при)\s+)?'
+            r'(?<![\w.,-])(?P<num>20|1\d|[1-9])-(?P<suf>[мхю])\b',
             re.IGNORECASE
         )
 
@@ -634,6 +650,26 @@ class RussianNormalizer:
             return text
         return self._replace_initials(text)
 
+    def _replace_ordinals(self, match: re.Match) -> str:
+        prep = match.group('prep')
+        num = int(match.group('num'))
+        suf = match.group('suf').lower()
+        stem = self._ORDINAL_STEMS_1_20[num]
+
+        if suf == 'ю':
+            ending = 'ью' if num == 3 else 'ую'
+        elif suf == 'х':
+            ending = 'ьих' if num == 3 else 'ых'
+        else:  # suf == 'м'
+            is_locative = prep is not None and prep.lower() in self._PREP_FOR_LOCATIVE
+            if num == 3:
+                ending = 'ьем' if is_locative else 'ьим'
+            else:
+                ending = 'ом' if is_locative else 'ым'
+
+        word = f"{stem}{ending}"
+        return f"{prep} {word}" if prep else word
+
     def _process_numeric_blocks(self, text: str) -> str:
         if not self.re_has_digits.search(text):
             return text
@@ -644,6 +680,10 @@ class RussianNormalizer:
             text = re.sub(r'(\d+(?:[.,]\d+)?)\s*%', self._replace_percentages, text)
 
         text = self.year_pattern.sub(self._replace_years, text)
+
+        if '-' in text:
+            text = self.ordinal_pattern.sub(self._replace_ordinals, text)
+
         text = re.sub(r'\b\d+[.,]\d+\b', self._replace_floats, text)
 
         return text

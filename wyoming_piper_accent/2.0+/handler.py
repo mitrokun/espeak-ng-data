@@ -33,7 +33,7 @@ from wyoming.tts import (
 from .download import VoiceNotFoundError, ensure_voice_exists, find_voice
 from .homographs import get_correction_words
 from .sentence_boundary import SentenceBoundaryDetector
-from .espeak_fixes import _ESPEAK_REGEX, remove_stress_for_espeak
+from .espeak_fixes import _ESPEAK_REGEX
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,14 +64,18 @@ _RUSSIAN_VOWELS = "аеёиоуыэюяАЕЁИОУЫЭЮЯ"
 _RUSSIAN_VOWELS_SET = frozenset(_RUSSIAN_VOWELS)
 _PUNCTUATION = ".,!?:[]{}<>'—–-/"
 
-# Поиск слов (букв) для быстрой проверки на омографы
-_WORDS_PATTERN = re.compile(r'\p{L}+')
+# Поиск слов целиком (включая '+' и '\u0301'), чтобы слова с ручным ударением
+# не резались на части и не триггерили модель
+_WORDS_PATTERN = re.compile(r'[\p{L}\u0301+]+')
 
-# Разделитель текста по пробелам и знакам пунктуации (для Silero и ручных ударений)
+# Разделитель текста по пробелам и знакам пунктуации (для раскрытия ручных ударений)
 _SPLIT_PATTERN = re.compile(f"([\\s{re.escape(_PUNCTUATION)}]+)")
 
 # Поиск ручного маркера ударения (+а, +е и т.д.)
 _USER_STRESS_PATTERN = re.compile(rf"\+([{_RUSSIAN_VOWELS}])")
+
+# Для RUAccent v2: 'о\u0301' -> '+о' (длина строки сохраняется: 2 -> 2 символа)
+_ACUTE_VOWEL_PATTERN = re.compile(rf"([{_RUSSIAN_VOWELS}])\u0301")
 
 # Проверка наличия английских букв в тексте
 _LATIN_CHECK_PATTERN = re.compile(r'[a-zA-Z]')
@@ -84,43 +88,65 @@ def preprocess_text_for_stress(
 
     correction_words = get_correction_words() if accentor else None
 
-    # --- 1. SILERO (ML) И МАСКИРОВКА ESPEAK ---
+    # --- 1. RUACCENT V2 И МАСКИРОВКА ESPEAK ---
     if accentor and correction_words:
-        # Временно маскируем фразы eSpeak, чтобы они не триггерили Silero
+        # Спаны фраз eSpeak в исходном тексте
+        espeak_spans = [(m.start(), m.end()) for m in _ESPEAK_REGEX.finditer(text)]
+
+        # Временно маскируем фразы eSpeak, чтобы они не триггерили модель
         text_without_espeak_phrases = _ESPEAK_REGEX.sub(" ", text)
 
-        # Ищем слова ТОЛЬКО в оставшейся части текста
-        remaining_words = {w.lower() for w in _WORDS_PATTERN.findall(text_without_espeak_phrases)}
+        # Игнорируем слова, в которых уже есть ручное ударение '+' или '\u0301'
+        remaining_words = {
+            w.lower()
+            for w in _WORDS_PATTERN.findall(text_without_espeak_phrases)
+            if _STRESS_MARK not in w and user_marker not in w
+        }
 
-        # Silero вызывается только если в тексте остались "свободные" омографы
+        # Модель вызывается только если в тексте остались "свободные" омографы
         if remaining_words & correction_words:
             try:
-                text_with_silero_stress = accentor(text)
+                # RUAccent v2 уважает '+', но не видит '\u0301' — подменяем только в копии
+                # (длина строки сохраняется 1-в-1, start/end совпадают с исходным text)
+                probe_text = (
+                    _ACUTE_VOWEL_PATTERN.sub(r"+\1", text)
+                    if _STRESS_MARK in text
+                    else text
+                )
+                analysis = accentor.analyze(probe_text)
 
-                original_parts = _SPLIT_PATTERN.split(text)
-                stressed_parts = _SPLIT_PATTERN.split(text_with_silero_stress)
+                out_parts: List[str] = []
+                cursor = 0
+                for item in analysis:
+                    start = item["start"]
+                    end = item["end"]
+                    if start < cursor:
+                        continue
 
-                if len(original_parts) == len(stressed_parts):
-                    final_parts = []
-                    for orig_part, stressed_part in zip(original_parts, stressed_parts):
-                        clean_word = orig_part.lower().strip(_PUNCTUATION)
-                        if clean_word in correction_words:
-                            final_parts.append(stressed_part)
-                        else:
-                            final_parts.append(orig_part)
-                    current_text = "".join(final_parts)
-                else:
-                    _LOGGER.debug(
-                        f"[{_ts()}] [STRESS SKIP] Parts mismatch: "
-                        f"{len(original_parts)} vs {len(stressed_parts)}."
-                    )
+                    orig_word = text[start:end]
+                    if user_marker in orig_word or _STRESS_MARK in orig_word:
+                        continue
+                    if orig_word.lower() not in correction_words:
+                        continue
+                    if any(
+                        start < es_end and end > es_start
+                        for es_start, es_end in espeak_spans
+                    ):
+                        continue
+
+                    stressed_word = item["out"]
+                    if stressed_word != orig_word:
+                        out_parts.append(text[cursor:start])
+                        out_parts.append(stressed_word)
+                        cursor = end
+
+                if cursor > 0:
+                    out_parts.append(text[cursor:])
+                    current_text = "".join(out_parts)
             except Exception as e:
-                _LOGGER.debug(f"[{_ts()}] Silero error: {e}")
-
-            # Подчищаем случайные авто-ударения Silero на фразах eSpeak
-            current_text = remove_stress_for_espeak(current_text)
+                _LOGGER.debug(f"[{_ts()}] RUAccent error: {e}")
         else:
-            _LOGGER.debug(f"[{_ts()}] [STR] Bypass (espeak_fixes)")
+            _LOGGER.debug(f"[{_ts()}] [STR] Bypass (espeak_fixes / manual stress)")
 
     # --- 2. РАСКРЫТИЕ ПОЛЬЗОВАТЕЛЬСКОГО МАРКЕРА '+' (ВЫСШИЙ ПРИОРИТЕТ) ---
     if user_marker in current_text:
@@ -359,6 +385,9 @@ class PiperEventHandler(AsyncEventHandler):
             return True
 
         except VoiceNotFoundError as err:
+            self.is_streaming = False
+            self.audio_started = False
+            self._sentence_buffer = []
             _LOGGER.error(f"Voice not found: {err}")
             await self.write_event(
                 Error(text=f"Voice not found: {err}", code="voice_not_found").event()
