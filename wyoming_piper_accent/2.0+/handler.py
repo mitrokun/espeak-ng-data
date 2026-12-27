@@ -85,6 +85,8 @@ def preprocess_text_for_stress(
     text: str, accentor: Optional[Any], user_marker: str = "+"
 ) -> str:
     current_text = text
+    bypassed = False
+    failed = False
 
     correction_words = get_correction_words() if accentor else None
 
@@ -144,9 +146,10 @@ def preprocess_text_for_stress(
                     out_parts.append(text[cursor:])
                     current_text = "".join(out_parts)
             except Exception as e:
+                failed = True
                 _LOGGER.debug(f"[{_ts()}] RUAccent error: {e}")
         else:
-            _LOGGER.debug(f"[{_ts()}] [STR] Bypass (espeak_fixes / manual stress)")
+            bypassed = True
 
     # --- 2. РАСКРЫТИЕ ПОЛЬЗОВАТЕЛЬСКОГО МАРКЕРА '+' (ВЫСШИЙ ПРИОРИТЕТ) ---
     if user_marker in current_text:
@@ -164,14 +167,27 @@ def preprocess_text_for_stress(
 
             if user_marker in part:
                 processed_word = _USER_STRESS_PATTERN.sub(
-                    lambda m: m.group(1) if m.group(1) in "ёЁ" else m.group(1) + _STRESS_MARK, part
+                    lambda m: m.group(1) if m.group(1) in "ёЁ" else m.group(1) + _STRESS_MARK,
+                    part,
                 )
                 final_unicode_parts.append(processed_word)
             else:
                 final_unicode_parts.append(part)
-        return "".join(final_unicode_parts)
+        result = "".join(final_unicode_parts)
+    else:
+        result = current_text.replace(user_marker, "")
 
-    return current_text.replace(user_marker, "")
+    if bypassed:
+        if result != text:
+            _LOGGER.debug(f"[{_ts()}] [STR] bypass: {result}")
+        else:
+            _LOGGER.debug(f"[{_ts()}] [STR] bypass")
+    elif result != text:
+        _LOGGER.debug(f"[{_ts()}] [STR] {result}")
+    elif accentor and correction_words and not failed:
+        _LOGGER.debug(f"[{_ts()}] [STR] no change")
+
+    return result
 
 
 _VOICES_CACHE: OrderedDict[str, PiperVoice] = OrderedDict()
@@ -276,32 +292,24 @@ class PiperEventHandler(AsyncEventHandler):
 
         # 4. Нормализация текста
         temp_text = sentence
-        log_steps = []
+        _LOGGER.debug(f"[{_ts()}] [RAW] {sentence}")
 
         if is_russian:
             if self.eng_normalizer and _LATIN_CHECK_PATTERN.search(temp_text):
                 transformed = self.eng_normalizer.normalize(temp_text)
                 if transformed != temp_text:
                     temp_text = transformed
-                    log_steps.append(f"[{_ts()}] [ENG] {temp_text}")
+                    _LOGGER.debug(f"[{_ts()}] [ENG] {temp_text}")
 
             if self.rus_normalizer:
                 transformed = self.rus_normalizer.normalize(temp_text)
                 if transformed != temp_text:
                     temp_text = transformed
-                    log_steps.append(f"[{_ts()}][RUS] {temp_text}")
+                    _LOGGER.debug(f"[{_ts()}] [RUS] {temp_text}")
 
-            transformed = preprocess_text_for_stress(temp_text, self.accentor)
-            if transformed != temp_text:
-                temp_text = transformed
-                log_steps.append(f"[{_ts()}] [STR] {temp_text}")
+            temp_text = preprocess_text_for_stress(temp_text, self.accentor)
 
-        _LOGGER.debug(f"[{_ts()}] [RAW] {sentence}")
-        for log_entry in log_steps:
-            _LOGGER.debug(log_entry)
-
-        if is_russian:
-            _LOGGER.debug(f"[{_ts()}][PREP DONE]")
+            _LOGGER.debug(f"[{_ts()}] [PREP DONE]")
         else:
             _LOGGER.debug(f"[{_ts()}] [PREP SKIP] Non-Russian voice ({lang_id})")
 

@@ -361,6 +361,11 @@ class RussianNormalizer:
         if 2 <= last <= 4: return forms[1]
         return forms[2]
 
+    @staticmethod
+    def _num2words_ru(num: int, **kwargs) -> str:
+        text = num2words(num, lang='ru', **kwargs)
+        return re.sub(r'\bсорок\b', 'с+орок', text)
+
     def _float_to_text(self, num_str: str, for_percent: bool = False) -> str:
         if not NUM2WORDS_AVAILABLE:
             return num_str.replace('.', ' и ').replace(',', ' и ')
@@ -371,13 +376,13 @@ class RussianNormalizer:
             int_part = int(parts[0])
             frac_part = int(parts[1])
             frac_len = len(parts[1])
-            int_text = num2words(int_part, lang='ru')
-            
+            int_text = self._num2words_ru(int_part)
+
             if frac_len == 1:
-                frac_text = num2words(frac_part, lang='ru')
+                frac_text = self._num2words_ru(frac_part)
                 return f"{int_text} и {frac_text}"
 
-            frac_text = num2words(frac_part, lang='ru')
+            frac_text = self._num2words_ru(frac_part)
             last_two = frac_part % 100
             last_digit = frac_part % 10
             if last_digit == 1 and last_two != 11:
@@ -476,7 +481,7 @@ class RussianNormalizer:
 
         if not is_ordinal:
             try:
-                cardinal_text = num2words(num_val, lang='ru')
+                cardinal_text = self._num2words_ru(num_val)
                 if match.group(0)[0].isupper():
                     cardinal_text = cardinal_text[0].upper() + cardinal_text[1:]
                 return f"{cardinal_text} {god_word_raw}"
@@ -583,8 +588,9 @@ class RussianNormalizer:
             stressed_vek = self._CENTURY_PLURAL_STRESS.get(vek_low)
             vek_word = self._restore_case(vek_raw, stressed_vek) if stressed_vek else vek_raw
 
-            separator = f" {sep} " if sep in {'и', 'или'} else f" {sep} "
-            res = f"{t1}{separator}{t2} {vek_word}"
+            # separator = f" {sep} " if sep in {'и', 'или'} else f" {sep} "
+            # res = f"{t1}{separator}{t2} {vek_word}"
+            res = f"{t1} {sep} {t2} {vek_word}"
         else:
             rule = self._CENTURY_SUFFIX_MAP.get(vek_low, self._CENTURY_SUFFIX_MAP['век'])
             t1 = self._ordinal_century(n1, rule)
@@ -597,8 +603,8 @@ class RussianNormalizer:
 
             res = f"{t1} {vek_word}"
 
-        if match.group(0)[0].isupper():
-            res = res[0].upper() + res[1:]
+        # if match.group(0)[0].isupper():
+        #     res = res[0].upper() + res[1:]
 
         return res
 
@@ -675,6 +681,17 @@ class RussianNormalizer:
             return text
 
         text = self.date_pattern.sub(self._replace_dates, text)
+
+        # Разделители тысяч:
+        # - пробел / неразрывный пробел / узкий пробел: 40 000, 1 000 000, 12 500
+        # - запятые (англ. формат): 40,000, 1,000,000 (десятичные 0,000 / 1,025 / 3,14 не трогает)
+        text = re.sub(
+            r'\b[1-9]\d{0,2}(?:[ \u00a0\u202f]\d{3})+\b'
+            r'|\b[1-9]\d{0,2}(?:,\d{3}){2,}\b'
+            r'|\b[1-9]\d{0,2},000\b',
+            lambda m: re.sub(r'[,\s\u00a0\u202f]+', '', m.group(0)),
+            text,
+        )
 
         if '%' in text:
             text = re.sub(r'(\d+(?:[.,]\d+)?)\s*%', self._replace_percentages, text)
