@@ -8,7 +8,8 @@ import logging
 import random
 import time
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import regex as re
 
@@ -51,6 +52,17 @@ except ImportError:
     RussianNormalizer = None
     RUS_AVAILABLE = False
 
+try:
+    from .openvino_backend import (
+        OV_AVAILABLE,
+        apply_ort_no_spin,
+        attach_hybrid_decoder,
+    )
+except ImportError:
+    OV_AVAILABLE = False
+    apply_ort_no_spin = None
+    attach_hybrid_decoder = None
+
 
 def _ts() -> str:
     """Возвращает абсолютный таймстемп с миллисекундами."""
@@ -77,8 +89,9 @@ _USER_STRESS_PATTERN = re.compile(rf"\+([{_RUSSIAN_VOWELS}])")
 # Для RUAccent v2: 'о\u0301' -> '+о' (длина строки сохраняется: 2 -> 2 символа)
 _ACUTE_VOWEL_PATTERN = re.compile(rf"([{_RUSSIAN_VOWELS}])\u0301")
 
-# Проверка наличия английских букв в тексте
+# Проверка наличия английских и кириллических букв в тексте
 _LATIN_CHECK_PATTERN = re.compile(r'[a-zA-Z]')
+_CYRILLIC_CHECK_PATTERN = re.compile(r'[а-яА-ЯёЁ]')
 
 
 def preprocess_text_for_stress(
@@ -228,51 +241,12 @@ class PiperEventHandler(AsyncEventHandler):
                 self.rus_normalizer = RussianNormalizer(use_yo=cli_args.yo)
 
         self._sentence_buffer: List[str] = []
+        self._buffer_voice: Optional[Tuple[str, Optional[str]]] = None
+        self._last_voice: Optional[Tuple[str, Optional[str]]] = None
         self._buffer_char_limit = 25
 
-    async def _flush_buffer(self, synthesize_obj: Synthesize):
-        if not self._sentence_buffer:
-            return
-
-        combined_text = " ".join(self._sentence_buffer)
-        if len(self._sentence_buffer) > 1:
-            _LOGGER.debug(
-                f"[{_ts()}] [BUFFER] Merged {len(self._sentence_buffer)} items, "
-                f"total {len(combined_text)} chars"
-            )
-
-        self._sentence_buffer = []
-        syn_copy = Synthesize(text=combined_text, voice=synthesize_obj.voice)
-        await self._handle_synthesize(syn_copy, send_stop=False, break_type=None)
-
-    async def _process_and_synthesize(self, sentence: str, synthesize_obj: Synthesize):
-        # 1. Обработка маркеров структуры текста
-        if sentence in ("<PARAGRAPH_BREAK>", "<DIALOGUE_BREAK>"):
-            await self._flush_buffer(synthesize_obj)
-            b_type = "paragraph" if sentence == "<PARAGRAPH_BREAK>" else "dialogue"
-            await self._handle_synthesize(
-                synthesize_obj, send_stop=False, break_type=b_type
-            )
-            return
-
-        if not sentence.strip():
-            return
-
-        # 2. Фикс для Home Assistant
-        stripped_sentence = sentence.lstrip()
-        if self._is_first_sentence_in_event and stripped_sentence.startswith(("—", "–")):
-            await self._handle_synthesize(
-                synthesize_obj, send_stop=False, break_type="dialogue"
-            )
-
-        self._is_first_sentence_in_event = False
-
-        # 3. Выбор голоса и определение языка
-        voice_name = (
-            synthesize_obj.voice.name if synthesize_obj.voice else None
-        ) or self.cli_args.voice
+    def _get_voice_lang_id(self, voice_name: str) -> str:
         voice_info = self.voices_info.get(voice_name)
-
         if not voice_info:
             if voice_name not in self._custom_configs_cache:
                 try:
@@ -283,12 +257,90 @@ class PiperEventHandler(AsyncEventHandler):
                     self._custom_configs_cache[voice_name] = {}
             voice_info = self._custom_configs_cache[voice_name]
 
-        lang_id = (
+        return str(
             voice_info.get("espeak", {}).get("voice")
             or voice_info.get("language", {}).get("code")
             or voice_name
         )
-        is_russian = str(lang_id).lower().startswith("ru")
+
+    async def _flush_buffer(self, synthesize_obj: Synthesize):
+        if not self._sentence_buffer:
+            return
+
+        combined_text = " ".join(self._sentence_buffer)
+        buf_voice = self._buffer_voice
+        if len(self._sentence_buffer) > 1:
+            _LOGGER.debug(
+                f"[{_ts()}] [BUFFER] Merged {len(self._sentence_buffer)} items, "
+                f"total {len(combined_text)} chars"
+            )
+
+        self._sentence_buffer = []
+        self._buffer_voice = None
+        syn_copy = Synthesize(text=combined_text, voice=synthesize_obj.voice)
+        await self._handle_synthesize(
+            syn_copy,
+            send_stop=False,
+            break_type=None,
+            voice_override=buf_voice,
+        )
+
+    async def _process_and_synthesize(self, sentence: str, synthesize_obj: Synthesize):
+        # 1. Обработка маркеров структуры текста
+        if sentence in ("<PARAGRAPH_BREAK>", "<DIALOGUE_BREAK>"):
+            await self._flush_buffer(synthesize_obj)
+            b_type = "paragraph" if sentence == "<PARAGRAPH_BREAK>" else "dialogue"
+            await self._handle_synthesize(
+                synthesize_obj,
+                send_stop=False,
+                break_type=b_type,
+                voice_override=self._last_voice,
+            )
+            return
+
+        if not sentence.strip():
+            return
+
+        # 2. Фикс для Home Assistant
+        stripped_sentence = sentence.lstrip()
+        if self._is_first_sentence_in_event and stripped_sentence.startswith(("—", "–")):
+            await self._handle_synthesize(
+                synthesize_obj,
+                send_stop=False,
+                break_type="dialogue",
+                voice_override=self._last_voice,
+            )
+
+        self._is_first_sentence_in_event = False
+
+        # 3. Выбор голоса и определение языка
+        voice_name = (
+            synthesize_obj.voice.name if synthesize_obj.voice else None
+        ) or self.cli_args.voice
+        voice_speaker = synthesize_obj.voice.speaker if synthesize_obj.voice else None
+        if voice_name == self.cli_args.voice:
+            voice_speaker = voice_speaker or self.cli_args.speaker
+
+        lang_id = self._get_voice_lang_id(voice_name)
+        is_russian = lang_id.lower().startswith("ru")
+
+        if is_russian and self.cli_args.en_voice:
+            has_latin = bool(_LATIN_CHECK_PATTERN.search(sentence))
+            has_cyrillic = bool(_CYRILLIC_CHECK_PATTERN.search(sentence))
+
+            if has_latin and not has_cyrillic:
+                voice_name = self.cli_args.en_voice
+                voice_speaker = self.cli_args.en_speaker
+                lang_id = self._get_voice_lang_id(voice_name)
+                is_russian = False
+                _LOGGER.debug(f"[{_ts()}] [EN-ROUTE] -> {voice_name}")
+            elif not has_latin and not has_cyrillic and self._last_voice is not None:
+                voice_name, voice_speaker = self._last_voice
+                lang_id = self._get_voice_lang_id(voice_name)
+                is_russian = lang_id.lower().startswith("ru")
+
+        target_voice = (voice_name, voice_speaker)
+        self._last_voice = target_voice
 
         # 4. Нормализация текста
         temp_text = sentence
@@ -314,12 +366,16 @@ class PiperEventHandler(AsyncEventHandler):
             _LOGGER.debug(f"[{_ts()}] [PREP SKIP] Non-Russian voice ({lang_id})")
 
         # 5. Буферизация предложений
+        if self._sentence_buffer and self._buffer_voice != target_voice:
+            await self._flush_buffer(synthesize_obj)
+
         current_buf_len = sum(len(s) for s in self._sentence_buffer)
         new_len = len(temp_text)
 
         if (current_buf_len + new_len) > self._buffer_char_limit:
             await self._flush_buffer(synthesize_obj)
 
+        self._buffer_voice = target_voice
         self._sentence_buffer.append(temp_text)
 
         if len(temp_text) >= self._buffer_char_limit:
@@ -339,6 +395,8 @@ class PiperEventHandler(AsyncEventHandler):
                 self.sbd = SentenceBoundaryDetector(emit_break_markers=True)
                 self.audio_started = False
                 self._sentence_buffer = []
+                self._buffer_voice = None
+                self._last_voice = None
                 self._is_first_sentence_in_event = True
 
                 for sentence in self.sbd.add_chunk(synthesize.text):
@@ -364,6 +422,8 @@ class PiperEventHandler(AsyncEventHandler):
                 self.sbd = SentenceBoundaryDetector(emit_break_markers=True)
                 self._synthesize = Synthesize(text="", voice=stream_start.voice)
                 self._sentence_buffer = []
+                self._buffer_voice = None
+                self._last_voice = None
                 self._is_first_sentence_in_event = True
                 return True
 
@@ -388,6 +448,8 @@ class PiperEventHandler(AsyncEventHandler):
 
                 self.is_streaming = False
                 self.audio_started = False
+                self._buffer_voice = None
+                self._last_voice = None
                 return True
 
             return True
@@ -396,6 +458,8 @@ class PiperEventHandler(AsyncEventHandler):
             self.is_streaming = False
             self.audio_started = False
             self._sentence_buffer = []
+            self._buffer_voice = None
+            self._last_voice = None
             _LOGGER.error(f"Voice not found: {err}")
             await self.write_event(
                 Error(text=f"Voice not found: {err}", code="voice_not_found").event()
@@ -413,6 +477,7 @@ class PiperEventHandler(AsyncEventHandler):
         synthesize: Synthesize,
         send_stop: bool = True,
         break_type: Optional[str] = None,
+        voice_override: Optional[Tuple[str, Optional[str]]] = None,
     ) -> bool:
         global _VOICES_CACHE
 
@@ -427,18 +492,29 @@ class PiperEventHandler(AsyncEventHandler):
                     text += self.cli_args.auto_punctuation[0]
 
         # Получаем имя и спикера
-        voice_name, voice_speaker = (
-            (synthesize.voice.name, synthesize.voice.speaker)
-            if synthesize.voice
-            else (None, None)
-        )
-        voice_name = voice_name or self.cli_args.voice
+        if voice_override is not None:
+            voice_name, voice_speaker = voice_override
+        else:
+            voice_name, voice_speaker = (
+                (synthesize.voice.name, synthesize.voice.speaker)
+                if synthesize.voice
+                else (None, None)
+            )
+            voice_name = voice_name or self.cli_args.voice
 
-        if voice_name == self.cli_args.voice:
-            voice_speaker = voice_speaker or self.cli_args.speaker
+            if voice_name == self.cli_args.voice:
+                voice_speaker = voice_speaker or self.cli_args.speaker
 
         assert voice_name is not None
+        raw_voice_name = voice_name
         voice_name = self.voices_info.get(voice_name, {}).get("key", voice_name)
+        en_voice_key = (
+            self.voices_info.get(self.cli_args.en_voice, {}).get(
+                "key", self.cli_args.en_voice
+            )
+            if self.cli_args.en_voice
+            else None
+        )
 
         async with _VOICE_LOCK:
             if voice_name in _VOICES_CACHE:
@@ -458,6 +534,33 @@ class PiperEventHandler(AsyncEventHandler):
                 voice = PiperVoice.load(
                     model_path, config_path, use_cuda=self.cli_args.use_cuda
                 )
+
+                if not self.cli_args.use_cuda:
+                    model_path_obj = Path(model_path)
+                    if (
+                        self.cli_args.decoder_backend in ("npu", "gpu")
+                        and OV_AVAILABLE
+                        and attach_hybrid_decoder is not None
+                    ):
+                        try:
+                            attach_hybrid_decoder(
+                                voice,
+                                model_path_obj,
+                                backend=self.cli_args.decoder_backend,
+                                tile_frames=self.cli_args.ov_tile_frames,
+                                overlap_frames=self.cli_args.ov_overlap_frames,
+                                no_spin=self.cli_args.ort_no_spin,
+                            )
+                        except Exception as e:
+                            _LOGGER.warning(
+                                f"[{_ts()}] OpenVINO {self.cli_args.decoder_backend.upper()} "
+                                f"failed for '{voice_name}' ({e}). Falling back to ORT CPU."
+                            )
+                            if self.cli_args.ort_no_spin and apply_ort_no_spin is not None:
+                                apply_ort_no_spin(voice, model_path_obj)
+                    elif self.cli_args.ort_no_spin and apply_ort_no_spin is not None:
+                        apply_ort_no_spin(voice, model_path_obj)
+
                 _VOICES_CACHE[voice_name] = voice
                 _LOGGER.debug(f"[{_ts()}] Model loaded.")
 
@@ -515,12 +618,19 @@ class PiperEventHandler(AsyncEventHandler):
                         pass
 
             if not self.audio_started:
-                try:
-                    for _ in voice.synthesize("о́о́о́о́о́о́м", syn_config):
+                is_ru_voice = (
+                    voice_name != en_voice_key
+                    and self._get_voice_lang_id(raw_voice_name)
+                    .lower()
+                    .startswith("ru")
+                )
+                if is_ru_voice:
+                    try:
+                        for _ in voice.synthesize("о́о́о́о́о́о́м", syn_config):
+                            pass
+                        _LOGGER.debug(f"[{_ts()}] [WARM-UP]")
+                    except Exception:
                         pass
-                    _LOGGER.debug(f"[{_ts()}] [WARM-UP]")
-                except Exception:
-                    pass
 
                 await self.write_event(
                     AudioStart(rate=rate, width=width, channels=channels).event()

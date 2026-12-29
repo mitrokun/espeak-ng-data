@@ -12,9 +12,10 @@ from wyoming.server import AsyncServer, AsyncTcpServer
 
 from . import __version__
 from .download import ensure_voice_exists, find_voice, get_voices
-from .handler import PiperEventHandler, ENG_AVAILABLE, RUS_AVAILABLE
+from .handler import PiperEventHandler, ENG_AVAILABLE, RUS_AVAILABLE, OV_AVAILABLE
 
 _LOGGER = logging.getLogger(__name__)
+
 
 # --- ЦВЕТОВОЕ ФОРМАТИРОВАНИЕ ---
 class PiperColorFormatter(logging.Formatter):
@@ -26,11 +27,11 @@ class PiperColorFormatter(logging.Formatter):
 
     def format(self, record):
         log_message = super().format(record)
-        
+
         # Теперь ищем сокращенное "Synth:"
         if "Synth:" in record.getMessage():
             return f"{self.SYNTH_COLOR}{log_message}{self.RESET}"
-        
+
         return f"{self.DIM}{log_message}{self.RESET}"
 
 
@@ -48,6 +49,18 @@ async def main() -> None:
         "--voice",
         required=True,
         help="Default Piper voice to use (e.g., en_US-lessac-medium)",
+    )
+    parser.add_argument(
+        "--en-voice",
+        type=str,
+        default=None,
+        help="Optional English Piper voice for Latin-only sentences",
+    )
+    parser.add_argument(
+        "--en-speaker",
+        type=str,
+        default=None,
+        help="Name or id of speaker for --en-voice",
     )
     parser.add_argument("--uri", default="stdio://", help="unix:// or tcp://")
     parser.add_argument(
@@ -126,6 +139,31 @@ async def main() -> None:
         action="store_true",
         help="Use CUDA if available (requires onnxruntime-gpu)",
     )
+    # --- АРГУМЕНТЫ OPENVINO NPU / GPU ---
+    parser.add_argument(
+        "--decoder-backend",
+        default="cpu",
+        choices=["cpu", "npu", "gpu"],
+        help="Backend for Piper decoder: cpu (default), npu, or gpu (OpenVINO hybrid split)",
+    )
+    parser.add_argument(
+        "--ov-tile-frames",
+        type=int,
+        default=None,
+        help="Static tile size in frames for OpenVINO (default: 512 for gpu flow+dec, 256 for npu dec)",
+    )
+    parser.add_argument(
+        "--ov-overlap-frames",
+        type=int,
+        default=None,
+        help="Overlap padding in frames on each side (default: 64 for gpu flow+dec, 32 for npu dec)",
+    )
+    parser.add_argument(
+        "--ort-no-spin",
+        action="store_true",
+        help="Disable ORT CPU busy-wait thread spinning (saves battery on laptops)",
+    )
+    # -----------------------------------
     parser.add_argument(
         "--max-cached-voices",
         type=int,
@@ -160,10 +198,24 @@ async def main() -> None:
     if not args.download_dir:
         args.download_dir = args.data_dir[0]
 
+    if args.en_voice:
+        args.max_cached_voices = max(2, args.max_cached_voices)
+
+    if (
+        args.decoder_backend != "cpu"
+        and args.ov_tile_frames is not None
+        and args.ov_overlap_frames is not None
+        and args.ov_tile_frames <= 2 * args.ov_overlap_frames
+    ):
+        raise ValueError(
+            f"--ov-tile-frames ({args.ov_tile_frames}) must be > "
+            f"2 * --ov-overlap-frames ({args.ov_overlap_frames})"
+        )
+
     # --- НАСТРОЙКА ЛОГИРОВАНИЯ С ЦВЕТАМИ ---
     handler = logging.StreamHandler()
     handler.setFormatter(PiperColorFormatter(args.log_format))
-    
+
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.DEBUG if args.debug else logging.INFO)
     root_logger.addHandler(handler)
@@ -182,6 +234,27 @@ async def main() -> None:
         _LOGGER.info("Russian Normalizer: AVAILABLE")
     else:
         _LOGGER.warning("Russian Normalizer: NOT FOUND. Install `num2words`")
+
+    if args.decoder_backend != "cpu":
+        if OV_AVAILABLE:
+            _LOGGER.info(
+                f"Decoder backend: OpenVINO {args.decoder_backend.upper()} "
+                f"(tile={args.ov_tile_frames}, overlap={args.ov_overlap_frames}, "
+                f"ort_no_spin={args.ort_no_spin})"
+            )
+        else:
+            _LOGGER.warning(
+                f"Decoder backend '{args.decoder_backend}' requested, but OpenVINO/ONNX "
+                "is not installed. Install `openvino onnx`. Falling back to CPU."
+            )
+    elif args.ort_no_spin:
+        _LOGGER.info("Decoder backend: CPU (ort_no_spin=True)")
+
+    if args.en_voice:
+        _LOGGER.info(
+            f"English fallback voice: {args.en_voice} "
+            f"(max_cached_voices={args.max_cached_voices})"
+        )
 
     accentor = None
     if not args.no_automatic_stress:
@@ -224,7 +297,9 @@ async def main() -> None:
                 get_bcp47_lang(
                     voice_info.get("language", {}).get(
                         "code",
-                        voice_info.get("espeak", {}).get("voice", voice_name.split("_")[0]),
+                        voice_info.get("espeak", {}).get(
+                            "voice", voice_name.split("_")[0]
+                        ),
                     )
                 )
             ],
@@ -244,6 +319,8 @@ async def main() -> None:
     custom_voice_names: Set[str] = set()
     if args.voice not in voices_info:
         custom_voice_names.add(args.voice)
+    if args.en_voice and args.en_voice not in voices_info:
+        custom_voice_names.add(args.en_voice)
 
     for data_dir in args.data_dir:
         data_dir = Path(data_dir)
@@ -273,7 +350,7 @@ async def main() -> None:
                 lang_code_str = custom_config.get("espeak", {}).get("voice")
                 if not lang_code_str:
                     lang_code_str = custom_voice_path.stem.split("_")[0]
-            
+
             lang_code = get_bcp47_lang(lang_code_str)
             voices.append(
                 TtsVoice(
@@ -307,6 +384,14 @@ async def main() -> None:
     assert voice_name is not None
     ensure_voice_exists(voice_name, args.data_dir, args.download_dir, voices_info)
 
+    if args.en_voice:
+        en_voice_info = voices_info.get(args.en_voice, {})
+        en_voice_name = en_voice_info.get("key", args.en_voice)
+        assert en_voice_name is not None
+        ensure_voice_exists(
+            en_voice_name, args.data_dir, args.download_dir, voices_info
+        )
+
     server = AsyncServer.from_uri(args.uri)
 
     if args.zeroconf:
@@ -338,6 +423,7 @@ async def main() -> None:
 
     if args.openai_port:
         from .openai_server import start_openai_server
+
         tasks.append(
             start_openai_server(
                 args.openai_host,
